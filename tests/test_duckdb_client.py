@@ -20,9 +20,10 @@ def test_duckdb_client_save_and_query(temp_dir):
 
 def test_repository_save_and_summary_stats(test_repository):
     stats = test_repository.get_summary_stats()
-    assert stats["total_records"] > 0
+    # Excludes 'World' aggregate row (only country-level 'Canada' rows remain)
+    assert stats["total_records"] == 16
     assert stats["total_commodities"] == 2
-    assert stats["total_geographies"] == 2
+    assert stats["total_geographies"] == 1
 
 
 def test_repository_get_time_series(test_repository):

@@ -38,7 +38,8 @@ def test_pipeline_e2e_execution(temp_dir, sample_raw_df):
     summary = pipeline.run_autopilot()
 
     assert summary["run_id"].startswith("run_")
-    assert summary["summary_stats"]["total_records"] == 192
+    # Summary stats exclude 'World' aggregate rows (48 months * 2 commodities * 1 country = 96)
+    assert summary["summary_stats"]["total_records"] == 96
     assert summary["summary_stats"]["total_commodities"] == 2
     assert summary["quality_report"]["is_valid"] is True
 

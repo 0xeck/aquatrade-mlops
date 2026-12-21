@@ -78,18 +78,38 @@ class DuckDBClient:
                     f"Failed to save DataFrame into table '{table_name}': {e}"
                 ) from e
 
+    @staticmethod
+    def default_view_names(fact_table_name: str = "fact_trade") -> tuple[str, str]:
+        """Returns (monthly_summary_view, top_partners_view) scoped cleanly to fact_table_name."""
+        fact_table = DuckDBClient.validate_identifier(fact_table_name)
+        if fact_table == "fact_trade":
+            return "v_monthly_commodity_summary", "v_top_trading_partners"
+        return (
+            f"v_{fact_table}_monthly_commodity_summary",
+            f"v_{fact_table}_top_trading_partners",
+        )
+
     def initialize_star_schema(
         self,
         fact_table_name: str = "fact_trade",
         dim_commodity_table_name: str = "dim_commodity",
         dim_geography_table_name: str = "dim_geography",
         fact_forecast_table_name: str = "fact_forecasts",
+        monthly_summary_view_name: Optional[str] = None,
+        top_partners_view_name: Optional[str] = None,
     ) -> None:
         """Builds dimensional views and summary aggregates if the fact table exists."""
         fact_table = self.validate_identifier(fact_table_name)
         dim_commodity = self.validate_identifier(dim_commodity_table_name)
         dim_geography = self.validate_identifier(dim_geography_table_name)
         fact_forecasts = self.validate_identifier(fact_forecast_table_name)
+        default_monthly_view, default_partners_view = self.default_view_names(fact_table)
+        monthly_summary_view = self.validate_identifier(
+            monthly_summary_view_name or default_monthly_view
+        )
+        top_partners_view = self.validate_identifier(
+            top_partners_view_name or default_partners_view
+        )
         with self.get_connection() as conn:
             try:
                 # Dim Commodity View
@@ -112,9 +132,9 @@ class DuckDBClient:
                     WHERE GEOGRAPHY_DESC IS NOT NULL;
                 """)
 
-                # Monthly Commodity Summary View
+                # Monthly Commodity Summary View (excludes aggregate geographies to prevent double-counting)
                 conn.execute(f"""
-                    CREATE OR REPLACE VIEW v_monthly_commodity_summary AS
+                    CREATE OR REPLACE VIEW {monthly_summary_view} AS
                     SELECT
                         date,
                         COMMODITY_DESC AS commodity_desc,
@@ -131,12 +151,13 @@ class DuckDBClient:
                             ELSE NULL 
                         END AS weighted_export_price
                     FROM {fact_table}
+                    WHERE GEOGRAPHY_DESC NOT IN ('World', 'Unknown')
                     GROUP BY date, COMMODITY_DESC;
                 """)
 
                 # Top Partner View
                 conn.execute(f"""
-                    CREATE OR REPLACE VIEW v_top_trading_partners AS
+                    CREATE OR REPLACE VIEW {top_partners_view} AS
                     SELECT
                         GEOGRAPHY_DESC AS geography_desc,
                         SUM(export_vlu) AS total_export_value,
@@ -151,6 +172,7 @@ class DuckDBClient:
                 # Forecast Table Schema
                 conn.execute(f"""
                     CREATE TABLE IF NOT EXISTS {fact_forecasts} (
+                        run_id VARCHAR,
                         series_id VARCHAR,
                         commodity_desc VARCHAR,
                         geography_desc VARCHAR,
@@ -167,6 +189,9 @@ class DuckDBClient:
                         created_at TIMESTAMP
                     );
                 """)
+                conn.execute(
+                    f"ALTER TABLE {fact_forecasts} ADD COLUMN IF NOT EXISTS run_id VARCHAR;"
+                )
             except Exception as e:
                 raise RepositoryError(
                     f"Failed to initialize star schema & analytical views: {e}"

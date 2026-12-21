@@ -258,7 +258,7 @@ class AquaTradePipeline:
                     write_json(report_path, result.to_dict())
                     self.tracker.log_artifact(self._to_portable_path(report_path))
 
-                    # Register model in Model Registry with feature columns & portable paths
+                    # Register model in Model Registry with feature columns, anchor date, and calibration residuals
                     self.registry.register_model(
                         model_object=champion_model_obj,
                         series_id=series_id,
@@ -267,6 +267,11 @@ class AquaTradePipeline:
                         champion_model_name=result.champion_model,
                         metrics=result.evaluation.to_dict(),
                         feature_columns=result.feature_columns,
+                        anchor_date=result.anchor_date,
+                        calibration_residuals=result.calibration_residuals,
+                        calibration_steps=result.calibration_steps,
+                        geography_desc=result.geography_desc,
+                        confidence_level=self.config.confidence_level,
                     )
                 except InsufficientDataError as e:
                     skip_record = {
@@ -288,9 +293,12 @@ class AquaTradePipeline:
         if skipped_incomplete:
             self.reporter.print_skipped_series(skipped_incomplete)
 
-        # Persist forecasts to DuckDB
+        # Persist forecasts to DuckDB (idempotent upsert by series_id + forecast_date)
+        active_run_id = (
+            self.tracker._current_run["run_id"] if self.tracker._current_run is not None else None
+        )
         if all_results:
-            self.repository.save_forecasts(all_results)
+            self.repository.save_forecasts(all_results, run_id=active_run_id)
             self.reporter.print_leaderboard(all_results)
             # Show detailed forecast for top champion
             self.reporter.print_forecast_table(all_results[0], limit=resolved_horizon)
@@ -305,9 +313,12 @@ class AquaTradePipeline:
     def run_drift_check(self, df_transformed: pd.DataFrame) -> Any:
         """Compares historical baseline vs recent split to detect distribution shifts."""
         self.reporter.print_step(6, "Evaluating Data Distribution & Drift (PSI)")
+        working_df = df_transformed.copy()
+        if "GEOGRAPHY_DESC" in working_df.columns:
+            working_df = working_df[~working_df["GEOGRAPHY_DESC"].isin(["World", "Unknown"])]
         split_date = pd.to_datetime("2010-01-01")
-        baseline_df = df_transformed[df_transformed["date"] < split_date]
-        target_df = df_transformed[df_transformed["date"] >= split_date]
+        baseline_df = working_df[working_df["date"] < split_date]
+        target_df = working_df[working_df["date"] >= split_date]
 
         drift_report = self.drift_monitor.evaluate_drift(baseline_df, target_df)
         print(f"Overall Data Drift Status: {drift_report.overall_status}")

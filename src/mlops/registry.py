@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import joblib
 import sklearn
 
-from src.mlops.storage import write_json
+from src.mlops.storage import write_joblib, write_json
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -78,8 +78,13 @@ class ModelRegistry:
         version: Optional[str] = None,
         feature_columns: Optional[List[str]] = None,
         sklearn_version: Optional[str] = None,
+        anchor_date: Optional[str] = None,
+        calibration_residuals: Optional[List[float]] = None,
+        calibration_steps: Optional[List[int]] = None,
+        geography_desc: str = "World",
+        confidence_level: Optional[float] = None,
     ) -> Path:
-        """Saves a model artifact and updates the registry index with portable metadata."""
+        """Saves a model artifact atomically and updates the registry index with portable metadata."""
         version = version or f"run-{uuid.uuid4().hex}"
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", version) or version in {".", ".."}:
             raise ValueError("Invalid model version.")
@@ -93,8 +98,8 @@ class ModelRegistry:
         artifact_filename = f"model_{clean_series_id}_{version}.joblib"
         artifact_path = self._resolve_artifact_path(artifact_filename)
 
-        # Save model using joblib and compute integrity digest
-        joblib.dump(model_object, artifact_path)
+        # Save model atomically using temp file + os.replace and compute integrity digest
+        write_joblib(artifact_path, model_object)
         artifact_sha256 = self._compute_sha256(artifact_path)
 
         resolved_features = self._extract_feature_columns(model_object, feature_columns)
@@ -103,6 +108,7 @@ class ModelRegistry:
         metadata = {
             "series_id": series_id,
             "commodity_desc": commodity_desc,
+            "geography_desc": geography_desc,
             "target_metric": target_metric,
             "champion_model_name": champion_model_name,
             "version": version,
@@ -110,6 +116,16 @@ class ModelRegistry:
             "sha256": artifact_sha256,
             "metrics": metrics,
             "feature_columns": resolved_features,
+            "anchor_date": anchor_date,
+            "calibration_residuals": (
+                [float(r) for r in calibration_residuals]
+                if calibration_residuals is not None
+                else None
+            ),
+            "calibration_steps": (
+                [int(s) for s in calibration_steps] if calibration_steps is not None else None
+            ),
+            "confidence_level": float(confidence_level) if confidence_level is not None else None,
             "sklearn_version": sklearn_version or sklearn.__version__,
             "registered_at": datetime.now().isoformat(),
         }

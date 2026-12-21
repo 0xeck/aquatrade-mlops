@@ -58,11 +58,16 @@ class FeatureEngineer:
         series: pd.Series,
         lags: Tuple[int, ...] = DEFAULT_LAGS,
         rolling_windows: Tuple[int, ...] = DEFAULT_ROLLING_WINDOWS,
+        anchor_date: Optional[pd.Timestamp] = None,
     ) -> pd.DataFrame:
         df = pd.DataFrame({"target": series.values}, index=series.index)
 
-        # Time Trend
-        df["trend"] = np.arange(len(df))
+        # Time Trend: month offset relative to anchor_date (defaults to series start)
+        if anchor_date is not None:
+            anchor = pd.Timestamp(anchor_date)
+            df["trend"] = (df.index.year - anchor.year) * 12 + (df.index.month - anchor.month)
+        else:
+            df["trend"] = np.arange(len(df))
 
         # Calendar / Cyclical Seasonality
         months = df.index.month
@@ -189,19 +194,25 @@ class ForecastService:
         return np.full(horizon, vals[-1])
 
     @staticmethod
-    def _fit(estimator, history):
-        features = FeatureEngineer.create_features(history).dropna()
+    def _fit(estimator, history, anchor_date: Optional[pd.Timestamp] = None):
+        resolved_anchor = pd.Timestamp(anchor_date) if anchor_date is not None else history.index[0]
+        features = FeatureEngineer.create_features(history, anchor_date=resolved_anchor).dropna()
         model = clone(estimator)
         model.fit(features.drop(columns="target"), features["target"])
         return model
 
     @staticmethod
-    def _recursive_forecast(model, history, horizon):
+    def _recursive_forecast(model, history, horizon, anchor_date: Optional[pd.Timestamp] = None):
+        resolved_anchor = pd.Timestamp(anchor_date) if anchor_date is not None else history.index[0]
         extended = history.copy()
         predictions = []
         for _ in range(horizon):
             extended.loc[extended.index[-1] + pd.offsets.MonthBegin(1)] = np.nan
-            features = FeatureEngineer.create_features(extended).drop(columns="target").iloc[-1:]
+            features = (
+                FeatureEngineer.create_features(extended, anchor_date=resolved_anchor)
+                .drop(columns="target")
+                .iloc[-1:]
+            )
             value = float(model.predict(features)[0])
             if not np.isfinite(value):
                 raise ValueError("Model produced a nonfinite forecast.")
@@ -268,10 +279,13 @@ class ForecastService:
             raise InsufficientDataError(
                 "No configured candidate models are eligible for the available training history."
             )
+        anchor_ts = target_series.index[0]
+        anchor_date_iso = anchor_ts.date().isoformat()
         actuals = np.concatenate(
             [target_series.iloc[o : o + horizon_months].values for o in origins]
         )
         candidate_evals = []
+        candidate_predictions: Dict[str, np.ndarray] = {}
         for name in names:
             predictions = []
             for origin in origins:
@@ -280,18 +294,26 @@ class ForecastService:
                     if name in baselines:
                         pred = self._forecast_baseline(history, horizon_months, name)
                     else:
-                        model = self._fit(candidate_models[name], history)
-                        pred = self._recursive_forecast(model, history, horizon_months)
+                        model = self._fit(candidate_models[name], history, anchor_date=anchor_ts)
+                        pred = self._recursive_forecast(
+                            model, history, horizon_months, anchor_date=anchor_ts
+                        )
                     predictions.extend(pred)
                 except Exception as exc:
                     raise ModelTrainingError(
                         f"Candidate {name} failed at origin {history.index[-1]}."
                     ) from exc
-            candidate_evals.append(self._calculate_metrics(actuals, np.asarray(predictions), name))
+            preds_array = np.asarray(predictions, dtype=float)
+            candidate_predictions[name] = preds_array
+            candidate_evals.append(self._calculate_metrics(actuals, preds_array, name))
         # WAPE and MAE give identical rankings within a series; MAE also handles all-zero targets.
         candidate_evals.sort(key=lambda evaluation: evaluation.mae)
         champion_eval = candidate_evals[0]
         champion_name = champion_eval.model_name
+        champion_backtest_preds = candidate_predictions[champion_name]
+        calibration_residuals = [float(r) for r in (actuals - champion_backtest_preds)]
+        calibration_steps = [int((i % horizon_months) + 1) for i in range(len(actuals))]
+
         future_dates = pd.date_range(
             target_series.index[-1] + pd.offsets.MonthBegin(1), periods=horizon_months, freq="MS"
         ).date
@@ -300,9 +322,11 @@ class ForecastService:
             champion_model_obj = {"type": "baseline", "strategy": champion_name}
             feature_columns = ["target"]
         else:
-            champion_model_obj = self._fit(candidate_models[champion_name], target_series)
+            champion_model_obj = self._fit(
+                candidate_models[champion_name], target_series, anchor_date=anchor_ts
+            )
             future_preds = self._recursive_forecast(
-                champion_model_obj, target_series, horizon_months
+                champion_model_obj, target_series, horizon_months, anchor_date=anchor_ts
             )
             fitted_features = getattr(champion_model_obj, "feature_names_in_", None)
             feature_columns = (
@@ -311,14 +335,13 @@ class ForecastService:
                 else FeatureEngineer.get_feature_columns()
             )
 
-        # Heuristic uncertainty bands: nominal multiplier is not calibrated coverage.
+        # Heuristic uncertainty bands scaled by random-walk horizon factor sqrt(step_i).
         z = NormalDist().inv_cdf((1 + self.confidence_level) / 2)
         forecast_points: List[ForecastPoint] = []
         base_sigma = max(champion_eval.rmse, champion_eval.mae * 1.25, 0.1)
 
         for step_i, (f_date, f_val) in enumerate(zip(future_dates, future_preds), start=1):
-            # Uncertainty expands slightly with horizon: sqrt(step)
-            step_uncertainty = z * base_sigma * np.sqrt(step_i / 2.0)
+            step_uncertainty = z * base_sigma * np.sqrt(step_i)
             lower_ci = max(0.0, float(f_val - step_uncertainty))
             upper_ci = max(0.0, float(f_val + step_uncertainty))
 
@@ -347,9 +370,13 @@ class ForecastService:
                 "origins": [target_series.index[o - 1].isoformat() for o in origins],
                 "selection_metric": "MAE (same ranking as WAPE when defined)",
                 "score_role": "selection validation, not independent test performance",
-                "uncertainty": "uncalibrated heuristic bands",
+                "uncertainty": "uncalibrated heuristic bands (z * sigma * sqrt(h))",
+                "anchor_date": anchor_date_iso,
             },
             feature_columns=feature_columns,
+            anchor_date=anchor_date_iso,
+            calibration_residuals=calibration_residuals,
+            calibration_steps=calibration_steps,
         )
 
         return result, champion_model_obj

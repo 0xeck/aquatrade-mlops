@@ -1,14 +1,21 @@
 """ETL Transformation and Data Cleansing Use Case."""
 
+import logging
+
 import pandas as pd
 import numpy as np
 
 from src.domain.validation import DataValidator
 from src.domain.exceptions import DataQualityError
 
+logger = logging.getLogger(__name__)
+
 
 class ETLService:
     """Transforms raw aquaculture trade records into a structured, pivoted analytical dataset."""
+
+    def __init__(self) -> None:
+        self.last_dropped_invalid_dates: int = 0
 
     def transform(self, df: pd.DataFrame) -> pd.DataFrame:
         """Cleans, standardizes, pivots, and enriches raw trade records."""
@@ -24,10 +31,17 @@ class ETLService:
         year_str = df_clean["YEAR_ID"].astype(str)
         month_str = df_clean["TIMEPERIOD_ID"].astype(str).str.zfill(2)
         date_str = year_str + "-" + month_str + "-01"
-        df_clean["date"] = pd.to_datetime(date_str, errors="coerce")
+        df_clean["date"] = pd.to_datetime(date_str, format="%Y-%m-%d", errors="coerce")
 
-        # Drop any records with unparseable dates
-        df_clean = df_clean.dropna(subset=["date"])
+        # Drop any records with unparseable dates and log count clearly
+        dropped_invalid_dates = int(df_clean["date"].isna().sum())
+        self.last_dropped_invalid_dates = dropped_invalid_dates
+        if dropped_invalid_dates > 0:
+            logger.warning(
+                "Dropped %d raw trade record(s) with unparseable YEAR_ID/TIMEPERIOD_ID dates.",
+                dropped_invalid_dates,
+            )
+            df_clean = df_clean.dropna(subset=["date"])
 
         # Pivot trade attributes into dedicated columns
         index_cols = [
