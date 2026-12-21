@@ -1,5 +1,6 @@
 """End-to-End Pipeline Orchestrator coordinating Ingestion, ETL, Validation, DuckDB, Forecasting, and MLOps."""
 
+from datetime import datetime
 import math
 import time
 import uuid
@@ -19,7 +20,7 @@ from src.adapters.presenters.data_inspector import DataInspector
 from src.adapters.presenters.console_reporter import ConsoleReporter
 from src.mlops.tracker import ExperimentTracker
 from src.mlops.registry import ModelRegistry
-from src.mlops.monitoring import DataDriftMonitor
+from src.mlops.monitoring import DataDriftMonitor, DriftReport
 from src.domain.exceptions import InsufficientDataError
 from src.domain.models import ForecastResult, DataQualityReport
 
@@ -310,22 +311,194 @@ class AquaTradePipeline:
 
         return all_results
 
-    def run_drift_check(self, df_transformed: pd.DataFrame) -> Any:
-        """Compares historical baseline vs recent split to detect distribution shifts."""
-        self.reporter.print_step(6, "Evaluating Data Distribution & Drift (PSI)")
-        working_df = df_transformed.copy()
+    def run_prediction(
+        self,
+        series_ids: Optional[List[str]] = None,
+        horizon_months: Optional[int] = None,
+        save_to_db: bool = True,
+        run_id: Optional[str] = None,
+    ) -> List[ForecastResult]:
+        """Runs batch inference using latest registered models, persisted anchor_date, and conformal intervals."""
+        resolved_horizon = (
+            horizon_months if horizon_months is not None else self.config.default_forecast_horizon
+        )
+        self.reporter.print_step(
+            5, f"Running Batch Inference from Model Registry (Horizon: {resolved_horizon} months)"
+        )
+
+        registered = self.registry.list_models()
+        target_series_ids = list(series_ids) if series_ids is not None else list(registered.keys())
+        if not target_series_ids:
+            print("[INFO] No models registered yet. Run 'python main.py --step forecast' first.")
+            return []
+
+        results: List[ForecastResult] = []
+        skipped: List[Dict[str, Any]] = []
+
+        for s_id in target_series_ids:
+            model_obj, meta = self.registry.load_model(s_id)
+            commodity_desc = str(meta["commodity_desc"])
+            target_metric = str(meta["target_metric"])
+            parts = s_id.split("__")
+            geography_desc = str(
+                meta.get("geography_desc") or (parts[2] if len(parts) >= 3 else "World")
+            )
+
+            ts_df = self.repository.get_time_series(
+                commodity_desc=commodity_desc,
+                geography_desc=geography_desc,
+                metric=target_metric,
+            )
+
+            if ts_df.empty or int(ts_df["value"].isna().sum()) > 0:
+                missing_obs = int(ts_df["value"].isna().sum()) if not ts_df.empty else 0
+                reason = "no_observations" if ts_df.empty else "missing_observations"
+                skipped.append(
+                    {
+                        "series_id": s_id,
+                        "commodity_desc": commodity_desc,
+                        "geography_desc": geography_desc,
+                        "target_metric": target_metric,
+                        "reason": reason,
+                        "total_months": int(len(ts_df)),
+                        "missing_observations": missing_obs,
+                        "observed_months": int(len(ts_df)) - missing_obs,
+                        "detail": "Skipped batch prediction under strict no-imputation policy.",
+                    }
+                )
+                print(f"[SKIPPED:INCOMPLETE] {s_id}: {reason}")
+                continue
+
+            try:
+                result = self.forecaster.predict_with_model(
+                    model_object=model_obj,
+                    model_metadata=meta,
+                    time_series_df=ts_df,
+                    horizon_months=resolved_horizon,
+                )
+                results.append(result)
+                report_path = self.config.reports_dir / f"predict_{uuid.uuid4().hex}.json"
+                write_json(report_path, result.to_dict())
+            except InsufficientDataError as e:
+                skipped.append(
+                    {
+                        "series_id": s_id,
+                        "commodity_desc": commodity_desc,
+                        "geography_desc": geography_desc,
+                        "target_metric": target_metric,
+                        "reason": "insufficient_history",
+                        "total_months": int(len(ts_df)),
+                        "missing_observations": 0,
+                        "observed_months": int(len(ts_df)),
+                        "detail": str(e),
+                    }
+                )
+                print(f"[SKIPPED:INCOMPLETE] {s_id}: {e}")
+
+        self.last_skipped_incomplete = skipped
+        if skipped:
+            self.reporter.print_skipped_series(skipped)
+
+        if results:
+            if save_to_db:
+                resolved_run_id = run_id or f"predict-{uuid.uuid4().hex[:12]}"
+                self.repository.save_forecasts(results, run_id=resolved_run_id)
+            self.reporter.print_leaderboard(results)
+            self.reporter.print_forecast_table(results[0], limit=resolved_horizon)
+        else:
+            print("[INFO] No batch predictions were generated.")
+
+        return results
+
+    def run_drift_check(
+        self,
+        df_transformed: Optional[pd.DataFrame] = None,
+        recent_window_months: Optional[int] = None,
+        reference_window_months: Optional[int] = None,
+        retrain_on_drift: bool = False,
+    ) -> DriftReport:
+        """Compares a rolling reference window against the most recent window using PSI."""
+        recent_months = (
+            recent_window_months
+            if recent_window_months is not None
+            else self.config.drift_recent_window_months
+        )
+        ref_months = (
+            reference_window_months
+            if reference_window_months is not None
+            else self.config.drift_reference_window_months
+        )
+        if recent_months < 1 or ref_months < 1:
+            raise ValueError("Drift window lengths must be positive integers.")
+
+        self.reporter.print_step(
+            6,
+            f"Evaluating Rolling-Window Data Drift (PSI: last {recent_months}m vs prior {ref_months}m)",
+        )
+
+        source_df = (
+            df_transformed if df_transformed is not None else self.repository.get_all_facts()
+        )
+        working_df = source_df.copy()
         if "GEOGRAPHY_DESC" in working_df.columns:
             working_df = working_df[~working_df["GEOGRAPHY_DESC"].isin(["World", "Unknown"])]
-        split_date = pd.to_datetime("2010-01-01")
-        baseline_df = working_df[working_df["date"] < split_date]
-        target_df = working_df[working_df["date"] >= split_date]
+
+        if working_df.empty or "date" not in working_df.columns:
+            report = DriftReport(
+                metrics=[],
+                overall_status="INSUFFICIENT_DATA",
+                generated_at=datetime.now().isoformat(),
+            )
+            print("Overall Data Drift Status: INSUFFICIENT_DATA (no country-level records).")
+            return report
+
+        working_df["date"] = pd.to_datetime(working_df["date"])
+        max_date = working_df["date"].max()
+        target_start = max_date - pd.DateOffset(months=recent_months - 1)
+        ref_start = target_start - pd.DateOffset(months=ref_months)
+        ref_end = target_start - pd.DateOffset(months=1)
+
+        baseline_df = working_df[
+            (working_df["date"] >= ref_start) & (working_df["date"] < target_start)
+        ]
+        target_df = working_df[
+            (working_df["date"] >= target_start) & (working_df["date"] <= max_date)
+        ]
 
         drift_report = self.drift_monitor.evaluate_drift(baseline_df, target_df)
+        drift_report.baseline_period = (
+            f"{ref_start.date().isoformat()}..{ref_end.date().isoformat()}"
+        )
+        drift_report.target_period = (
+            f"{target_start.date().isoformat()}..{max_date.date().isoformat()}"
+        )
+        drift_report.baseline_rows = int(len(baseline_df))
+        drift_report.target_rows = int(len(target_df))
+
+        print(
+            f"Rolling Windows (excluding World/Unknown): "
+            f"Reference [{drift_report.baseline_period}] ({drift_report.baseline_rows:,} rows) "
+            f"vs Recent [{drift_report.target_period}] ({drift_report.target_rows:,} rows)"
+        )
         print(f"Overall Data Drift Status: {drift_report.overall_status}")
         for m in drift_report.metrics:
             print(
                 f" - {m.feature_name:<20}: PSI={m.psi_score:<6} ({m.status}) | Baseline Mean: {m.baseline_mean:>10.2f} -> Target Mean: {m.target_mean:>10.2f} ({m.mean_change_pct:+.1f}%)"
             )
+
+        if retrain_on_drift:
+            if drift_report.overall_status == "SIGNIFICANT_DRIFT":
+                print("[DRIFT POLICY] SIGNIFICANT_DRIFT detected; triggering automated retraining.")
+                self.run_forecasting(
+                    top_n=self.config.default_top_n_commodities,
+                    horizon_months=self.config.default_forecast_horizon,
+                )
+                drift_report.retrain_triggered = True
+            else:
+                print(
+                    f"[DRIFT POLICY] Status is {drift_report.overall_status}; retraining not triggered."
+                )
+
         return drift_report
 
     def run_autopilot(self) -> Dict[str, Any]:

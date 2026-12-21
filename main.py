@@ -24,7 +24,17 @@ def parse_args():
         "--step",
         type=str,
         default="all",
-        choices=["all", "etl", "inspect", "forecast", "stats", "models", "runs"],
+        choices=[
+            "all",
+            "etl",
+            "inspect",
+            "forecast",
+            "predict",
+            "drift",
+            "stats",
+            "models",
+            "runs",
+        ],
         help="Pipeline step to execute (default: all / autopilot mode)",
     )
     parser.add_argument(
@@ -51,6 +61,41 @@ def parse_args():
         default=str(config.processed_db_path),
         help="Path to DuckDB database file",
     )
+    parser.add_argument(
+        "--models-dir",
+        type=str,
+        default=str(config.models_dir),
+        help="Directory for registered model artifacts",
+    )
+    parser.add_argument(
+        "--reports-dir",
+        type=str,
+        default=str(config.reports_dir),
+        help="Directory for JSON forecast and prediction reports",
+    )
+    parser.add_argument(
+        "--series-id",
+        type=str,
+        default=None,
+        help="Optional registered series_id to target with --step predict",
+    )
+    parser.add_argument(
+        "--drift-window",
+        type=positive_int,
+        default=config.drift_recent_window_months,
+        help="Recent rolling window length in months for --step drift (default: 24)",
+    )
+    parser.add_argument(
+        "--drift-reference-window",
+        type=positive_int,
+        default=config.drift_reference_window_months,
+        help="Preceding reference window length in months for --step drift (default: 24)",
+    )
+    parser.add_argument(
+        "--retrain-on-drift",
+        action="store_true",
+        help="Trigger automated retraining during --step drift if SIGNIFICANT_DRIFT is detected",
+    )
     return parser.parse_args()
 
 
@@ -60,8 +105,12 @@ def main():
     custom_config = AppConfig(
         raw_data_path=Path(args.raw_path),
         processed_db_path=Path(args.db_path),
+        models_dir=Path(args.models_dir),
+        reports_dir=Path(args.reports_dir),
         default_forecast_horizon=args.horizon,
         default_top_n_commodities=args.top_n,
+        drift_recent_window_months=args.drift_window,
+        drift_reference_window_months=args.drift_reference_window,
     )
     custom_config.resolve_paths()
 
@@ -83,6 +132,20 @@ def main():
         pipeline.run_forecasting(
             top_n=args.top_n,
             horizon_months=args.horizon,
+        )
+
+    elif args.step == "predict":
+        target_series = [args.series_id] if args.series_id else None
+        pipeline.run_prediction(
+            series_ids=target_series,
+            horizon_months=args.horizon,
+        )
+
+    elif args.step == "drift":
+        pipeline.run_drift_check(
+            recent_window_months=args.drift_window,
+            reference_window_months=args.drift_reference_window,
+            retrain_on_drift=args.retrain_on_drift,
         )
 
     elif args.step == "stats":

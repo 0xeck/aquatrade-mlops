@@ -51,6 +51,10 @@ class AppConfig:
         ]
     )
 
+    # Rolling-window data drift monitoring configuration
+    drift_recent_window_months: int = 24
+    drift_reference_window_months: int = 24
+
     def resolve_paths(self):
         """Ensure paths are resolved relative to base_dir if relative."""
         if not self.raw_data_path.is_absolute():

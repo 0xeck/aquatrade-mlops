@@ -160,42 +160,44 @@ def test_p0_aggregate_geographies_excluded_from_aggregates_but_preserved_in_seri
 
 
 def test_p0_drift_check_excludes_world_and_unknown(temp_dir):
-    dates_old = pd.date_range("2008-01-01", periods=15, freq="MS")
-    dates_new = pd.date_range("2011-01-01", periods=15, freq="MS")
+    dates = pd.date_range("2020-01-01", periods=48, freq="MS")
     rows = []
-    for dt in list(dates_old) + list(dates_new):
-        # Stable country-level distribution
+    for idx, dt in enumerate(dates):
+        # Stable country-level distribution across both rolling 24m windows
         rows.append(
             {
                 "date": dt,
                 "GEOGRAPHY_DESC": "Canada",
-                "import_qty": 100.0,
-                "import_vlu": 500.0,
-                "export_qty": 80.0,
-                "export_vlu": 400.0,
+                "import_qty": 100.0 + (idx % 6),
+                "import_vlu": 500.0 + (idx % 6) * 10.0,
+                "export_qty": 80.0 + (idx % 6),
+                "export_vlu": 400.0 + (idx % 6) * 10.0,
                 "import_unit_price": 5.0,
                 "export_unit_price": 5.0,
             }
         )
-        # Massive shift ONLY in 'World' rows after 2010
-        world_mult = 1.0 if dt.year < 2010 else 1000.0
-        rows.append(
-            {
-                "date": dt,
-                "GEOGRAPHY_DESC": "World",
-                "import_qty": 100.0 * world_mult,
-                "import_vlu": 500.0 * world_mult,
-                "export_qty": 80.0 * world_mult,
-                "export_vlu": 400.0 * world_mult,
-                "import_unit_price": 5.0,
-                "export_unit_price": 5.0,
-            }
-        )
+        # Massive shift ONLY in 'World' and 'Unknown' aggregate rows in the recent 24 months
+        world_mult = 1.0 if idx < 24 else 1000.0
+        for agg_geo in ("World", "Unknown"):
+            rows.append(
+                {
+                    "date": dt,
+                    "GEOGRAPHY_DESC": agg_geo,
+                    "import_qty": 100.0 * world_mult,
+                    "import_vlu": 500.0 * world_mult,
+                    "export_qty": 80.0 * world_mult,
+                    "export_vlu": 400.0 * world_mult,
+                    "import_unit_price": 5.0,
+                    "export_unit_price": 5.0,
+                }
+            )
 
     df = pd.DataFrame(rows)
     pipeline = AquaTradePipeline(AppConfig(base_dir=temp_dir))
     report = pipeline.run_drift_check(df)
     assert report.overall_status == "STABLE"
+    assert report.baseline_rows == 24
+    assert report.target_rows == 24
     for metric in report.metrics:
         assert metric.psi_score == pytest.approx(0.0)
 
@@ -268,27 +270,23 @@ def test_p1_save_forecasts_is_idempotent_and_upgrades_legacy_table(temp_dir):
     ] == pytest.approx(1200.0)
 
 
-def test_p1_uncertainty_uses_sqrt_step_i(synthetic_time_series):
-    forecaster = ForecastService(
-        test_split_months=12,
-        min_series_length=24,
+def test_p1_uncertainty_fallback_uses_sqrt_step_i():
+    preds = np.array([1000.0, 1000.0, 1000.0, 1000.0])
+    lower, upper, method = ForecastService.compute_prediction_intervals(
+        predictions=preds,
         confidence_level=0.95,
-        candidate_models=["Naive"],
+        calibration_residuals=None,
+        fallback_rmse=50.0,
+        fallback_mae=30.0,
     )
-    result, _ = forecaster.run_tournament(
-        time_series_df=synthetic_time_series,
-        series_id="Test__export_vlu__World",
-        commodity_desc="Test",
-        target_metric="export_vlu",
-        horizon_months=4,
-    )
+    assert method == "heuristic_sqrt_h"
     z = NormalDist().inv_cdf((1 + 0.95) / 2)
-    base_sigma = max(result.evaluation.rmse, result.evaluation.mae * 1.25, 0.1)
+    base_sigma = max(50.0, 30.0 * 1.25, 0.1)
 
-    for step_i, point in enumerate(result.predictions, start=1):
+    for step_i in range(1, 5):
         expected_half = z * base_sigma * np.sqrt(step_i)
-        expected_upper = round(point.predicted_value + expected_half, 2)
-        assert point.upper_bound == pytest.approx(expected_upper, abs=0.02)
+        assert upper[step_i - 1] == pytest.approx(1000.0 + expected_half)
+        assert lower[step_i - 1] == pytest.approx(max(0.0, 1000.0 - expected_half))
 
 
 def test_p2_anchor_date_and_residuals_persisted_and_align_trend(temp_dir, synthetic_time_series):

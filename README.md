@@ -29,10 +29,10 @@ flowchart LR
 
 ### Core Capabilities
 
-- **ETL & Data Quality (`src/use_cases/etl_pipeline.py`, `src/domain/validation.py`):** Schema checks, nonnegative/finite measurement enforcement, monthly aggregation preserving nullable `HS_CODE` keys, derived unit prices and trade balances, and IQR outlier profiling.
-- **Analytical Storage (`src/infrastructure/db/`, `src/infrastructure/repositories/`):** DuckDB fact persistence (`fact_trade`), dimensional/summary SQL views (`dim_commodity`, `dim_geography`, `v_monthly_commodity_summary`, `v_top_trading_partners`), and append-only forecast history (`fact_forecasts`).
-- **Recursive Forecasting Tournament (`src/use_cases/forecast_service.py`):** Compares `Naive`, `SeasonalNaive`, `MovingAverage`, `LinearTrend` (legacy name for `LinearRegression` over all engineered features), `RidgeRegression` (`StandardScaler` + `Ridge`), `RandomForest`, and `GradientBoosting` across identical expanding-window, nonoverlapping $H$-month blocks.
-- **Local MLOps Utilities (`src/mlops/`):** Atomic JSON storage (`storage.py`), UUID-versioned `joblib` model registry storing `feature_columns`, `sklearn_version`, and portable relative artifact paths (`registry.py`), run/dataset SHA-256 experiment tracking with portable relative report paths and NaN-safe aggregate `avg_champion_mape` (`tracker.py`), and Population Stability Index comparison (`monitoring.py`).
+- **ETL & Data Quality (`src/use_cases/etl_pipeline.py`, `src/domain/validation.py`):** Schema checks, nonnegative/finite measurement enforcement, warning logs for dropped invalid dates, monthly aggregation preserving nullable `HS_CODE` keys, derived unit prices and trade balances, and IQR outlier profiling.
+- **Analytical Storage (`src/infrastructure/db/`, `src/infrastructure/repositories/`):** DuckDB fact persistence (`fact_trade`), dimensional/summary SQL views scoped per fact table (`dim_commodity`, `dim_geography`, `v_monthly_commodity_summary`, `v_top_trading_partners`) excluding aggregate `World` and `Unknown` rows from global rollups, and idempotent forecast upserts (`fact_forecasts`) keyed by `(series_id, forecast_date)` with `run_id`.
+- **Recursive Forecasting & Batch Inference (`src/use_cases/forecast_service.py`):** Compares `Naive`, `SeasonalNaive`, `MovingAverage`, `LinearTrend` (`LinearRegression` over all engineered features), `RidgeRegression` (`StandardScaler` + `Ridge`), `RandomForest`, and `GradientBoosting` across identical expanding-window, nonoverlapping $H$-month blocks. Outputs split-conformal prediction intervals calibrated from walk-forward residuals (falling back to $z \cdot \sigma \cdot \sqrt{h}$ when residuals are absent), and supports `--step predict` batch inference with persisted `anchor_date` trend alignment.
+- **Local MLOps Utilities (`src/mlops/`):** Atomic JSON and `joblib` storage (`storage.py`), SHA-256 verified UUID-versioned model registry storing `feature_columns`, `anchor_date`, `calibration_residuals`, `sklearn_version`, and portable relative artifact paths (`registry.py`), run/dataset SHA-256 experiment tracking (`tracker.py`), and rolling-window PSI drift monitoring with optional automated retraining (`monitoring.py`).
 
 ---
 
@@ -41,8 +41,8 @@ flowchart LR
 ```text
 aquatrade-mlops/
 ├── LICENSE                              # MIT License (code only; dataset rights separate)
-├── main.py                              # CLI entrypoint (--step all|etl|inspect|forecast|stats|models|runs)
-├── pyproject.toml                       # pytest and Ruff configuration (Python 3.12)
+├── main.py                              # CLI entrypoint (--step all|etl|inspect|forecast|predict|drift|stats|models|runs)
+├── pyproject.toml                       # Build metadata, pytest, and Ruff configuration (Python 3.12)
 ├── requirements.txt                     # Pinned runtime dependencies (-c constraints.txt)
 ├── requirements-dev.txt                 # Pinned dev/test/lint dependencies
 ├── constraints.txt                      # Pinned transitive dependency lock
@@ -56,7 +56,7 @@ aquatrade-mlops/
 │   ├── use_cases/                       # ETLService, ForecastService, AquaTradePipeline orchestrator
 │   ├── adapters/                        # Domain mappers, DataInspector, ConsoleReporter
 │   └── mlops/                           # ModelRegistry, ExperimentTracker, DataDriftMonitor, atomic storage
-├── tests/                               # 9 synthetic test suites (66 pytest cases)
+├── tests/                               # 11 synthetic test suites (90 pytest cases)
 ├── docs/
 │   ├── DATA.md                          # Verified dataset profile, schema dictionary, provenance status
 │   ├── BENCHMARK.md                     # Reproducible benchmark protocol and caveats
@@ -98,14 +98,20 @@ python main.py --step etl
 python main.py --step inspect
 python main.py --step stats
 python main.py --step forecast --top-n 1 --horizon 12
+python main.py --step predict --horizon 12
+python main.py --step predict --series-id "Pacific salmon, frozen__export_vlu__World" --horizon 6
+python main.py --step drift --drift-window 24 --drift-reference-window 24
+python main.py --step drift --retrain-on-drift
 python main.py --step models
 python main.py --step runs
 python main.py --step all --top-n 1 --horizon 12
 ```
 
-- `--raw-path` and `--db-path` override input CSV and DuckDB paths (relative paths resolve from repo root).
-- `--top-n` and `--horizon` require positive integers. `forecast` and `stats` require ETL persistence first.
-- `all` runs ETL, inspection, DuckDB persistence, forecasting, and PSI tracking under an experiment run.
+- `--raw-path`, `--db-path`, `--models-dir`, and `--reports-dir` override input CSV, DuckDB, model registry, and report paths (relative paths resolve from repo root).
+- `--top-n`, `--horizon`, `--drift-window`, and `--drift-reference-window` require positive integers. `forecast`, `predict`, `drift`, and `stats` require ETL persistence first.
+- `predict` loads the latest SHA-256 verified model(s) from the registry (or a single `--series-id`), aligns the `trend` feature using the persisted `anchor_date`, and outputs forecasts with split-conformal intervals calibrated from backtest residuals (falling back to $z \cdot \sigma \cdot \sqrt{h}$ when residuals are unavailable).
+- `drift` compares the recent rolling window (default 24 months) against the preceding reference window (default 24 months) on country-level records (excluding `World` and `Unknown`). Passing `--retrain-on-drift` triggers retraining automatically when `SIGNIFICANT_DRIFT` is detected.
+- `all` runs ETL, inspection, DuckDB persistence, forecasting, and rolling-window PSI tracking under an experiment run.
 - **Data-readiness policy:** Missing observations are never silently zero-filled or imputed. Under the explicit `skip_incomplete_no_imputation` policy, `python main.py --step all` cleanly logs and records incomplete series under a structured `skipped_incomplete` summary (and report artifact) while valid complete series proceed through forecasting, evaluation, registration, and reporting. On the bundled CSV with default settings (`--top-n 5`, `export_vlu` and `import_vlu`), 7 complete series are forecasted and registered while 3 incomplete `export_vlu` series are skipped cleanly.
 
 ### Reproducible Single-Series Benchmark
@@ -127,8 +133,8 @@ python -m scripts.benchmark \
 
 - **Recursive Leakage-Free Validation:** The final evaluation window (default 24 months) is split into complete, nonoverlapping $H$-month blocks right-aligned to the last observed month. Features use shifted lags (`1, 2, 3, 6, 12`), shifted rolling stats (`3, 6, 12`), calendar cyclical encodings, and linear trend. At every multi-step horizon step, model predictions are fed back recursively—future actuals never enter features. `RidgeRegression` fits `StandardScaler` strictly on each training prefix; negative outputs are clipped to zero; fixed seed `42` is used where applicable.
 - **Metrics & Selection:** Champions are selected by unrounded validation **MAE** (equivalent to **WAPE** ranking when targets are positive; ties favor earlier candidates starting with `Naive`). **MAPE** averages relative error over nonzero actuals only; undefined percentages or $R^2$ persist as `NaN` in Python and `null` in JSON.
-- **Heuristic Uncertainty Bands:** Forecast bounds use validation RMSE/MAE scaled by $\sqrt{h}$ and a normal multiplier from `confidence_level`. They are **uncalibrated heuristic bands**, not validated 95% prediction intervals.
-- **Storage & Monitoring:** JSON writes use atomic replacement and reject corrupt indexes, assuming a single writer (no file locks or cross-file transactions). Only load trusted `.joblib` artifacts. PSI compares pre-2010 vs. post-2010 feature distributions as an exploratory check (requiring $\ge 10$ finite samples per window), not online drift detection.
+- **Prediction Intervals:** Forecasts use split-conformal prediction intervals calibrated from walk-forward backtest residuals (horizon-normalized by $\sqrt{h}$ when per-step residual indices are recorded). When calibration residuals are unavailable (such as legacy registered artifacts), intervals fall back to $z \cdot \sigma \cdot \sqrt{h}$.
+- **Storage & Monitoring:** JSON and `joblib` writes use same-directory temp files with atomic `os.replace`, and model loading enforces directory confinement and SHA-256 checksum verification. PSI compares configurable rolling windows (default: last 24 months vs. preceding 24 months) on country-level records excluding `World` and `Unknown`, with optional `--retrain-on-drift` automation when `SIGNIFICANT_DRIFT` is detected.
 
 ---
 
@@ -136,7 +142,7 @@ python -m scripts.benchmark \
 
 ### Automated Quality & Real-Data ETL Profile
 
-- **CI & Test Suite:** **66 passed, 0 failed, 0 skipped** across 9 test modules in `tests/` (synthetic fixtures covering E2E pipeline, recursive leakage regression, horizon/zero/missing validation, `skipped_incomplete` data-readiness policy, NaN-safe `avg_champion_mape`, `AppConfig` wiring, portable registry metadata with `feature_columns` and `sklearn_version`, ETL, DuckDB, tracker, PSI, and CLI errors), plus clean `ruff check` and `ruff format --check` (see [docs/ENGINEERING_AUDIT.md](docs/ENGINEERING_AUDIT.md)).
+- **CI & Test Suite:** **90 passed, 0 failed, 0 skipped** across 11 test modules in `tests/` (synthetic fixtures covering E2E pipeline, recursive leakage regression, horizon/zero/missing validation, `World`/`Unknown` deduplication, idempotent forecast upserts, split-conformal intervals, `anchor_date` inference parity, atomic registry writes, rolling-window drift + `--retrain-on-drift`, `--step predict` CLI, `skipped_incomplete` policy, ETL, DuckDB, tracker, PSI, and security checks), plus clean `ruff check` and `ruff format --check`.
 - **Real-Data End-to-End Pipeline (`python main.py --step all`):** Runs cleanly with exit code 0 on the bundled CSV — 283,178 raw rows transformed into **125,453 monthly facts** (retaining 43,237 facts with missing `HS_CODE`), **7 complete series** forecasted and registered, and **3 incomplete series** cleanly recorded in `skipped_incomplete` without silent imputation.
 
 ### Illustrative Single-Series Benchmark (`docs/benchmark-example.json`)

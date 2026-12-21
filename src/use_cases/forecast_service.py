@@ -1,5 +1,6 @@
 """ML-based time-series forecasting service with automated model selection and backtesting."""
 
+import math
 from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -221,6 +222,204 @@ class ForecastService:
             predictions.append(value)
         return np.asarray(predictions)
 
+    @staticmethod
+    def compute_prediction_intervals(
+        predictions: np.ndarray,
+        confidence_level: float = 0.95,
+        calibration_residuals: Optional[List[float]] = None,
+        calibration_steps: Optional[List[int]] = None,
+        fallback_rmse: Optional[float] = None,
+        fallback_mae: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, str]:
+        """Computes split-conformal prediction intervals with clean fallback to z * sigma * sqrt(h)."""
+        if not 0 < confidence_level < 1:
+            raise ValueError("confidence_level must be strictly between 0 and 1.")
+
+        preds = np.asarray(predictions, dtype=float)
+        horizon = len(preds)
+        if horizon == 0:
+            return np.array([], dtype=float), np.array([], dtype=float), "empty"
+
+        future_steps = np.arange(1, horizon + 1, dtype=float)
+
+        if calibration_residuals is not None and len(calibration_residuals) > 0:
+            raw_res = np.asarray(calibration_residuals, dtype=float)
+            finite_mask = np.isfinite(raw_res)
+            abs_res = np.abs(raw_res[finite_mask])
+            n = len(abs_res)
+            if n >= 1:
+                q_level = min(1.0, math.ceil((n + 1) * confidence_level) / n)
+                use_step_norm = False
+                if calibration_steps is not None and len(calibration_steps) == len(raw_res):
+                    steps_arr = np.asarray(calibration_steps, dtype=float)[finite_mask]
+                    if np.isfinite(steps_arr).all() and (steps_arr >= 1).all():
+                        use_step_norm = True
+                        normalized_scores = abs_res / np.sqrt(steps_arr)
+                        q_score = float(np.quantile(normalized_scores, q_level, method="higher"))
+                        half_widths = q_score * np.sqrt(future_steps)
+                if not use_step_norm:
+                    q_hat = float(np.quantile(abs_res, q_level, method="higher"))
+                    half_widths = np.full(horizon, q_hat, dtype=float)
+
+                lower = np.maximum(0.0, preds - half_widths)
+                upper = np.maximum(0.0, preds + half_widths)
+                return lower, upper, "split_conformal"
+
+        # Parametric random-walk fallback when calibration residuals are unavailable
+        z = NormalDist().inv_cdf((1 + confidence_level) / 2)
+        rmse_val = (
+            float(fallback_rmse)
+            if fallback_rmse is not None and np.isfinite(fallback_rmse)
+            else 0.0
+        )
+        mae_val = (
+            float(fallback_mae) if fallback_mae is not None and np.isfinite(fallback_mae) else 0.0
+        )
+        base_sigma = max(rmse_val, mae_val * 1.25, 0.1)
+        half_widths = z * base_sigma * np.sqrt(future_steps)
+        lower = np.maximum(0.0, preds - half_widths)
+        upper = np.maximum(0.0, preds + half_widths)
+        return lower, upper, "heuristic_sqrt_h"
+
+    @staticmethod
+    def _validate_monthly_series(time_series_df: pd.DataFrame) -> pd.Series:
+        """Validates a monthly DataFrame and returns a clean float target Series indexed by date."""
+        ts = time_series_df.copy()
+        ts["date"] = pd.to_datetime(ts["date"], errors="raise")
+        if ts["date"].isna().any() or not ts["date"].dt.is_month_start.all():
+            raise ValueError("Dates must be valid month starts.")
+        ts = ts.sort_values("date").set_index("date")
+        target_series = ts["value"].astype(float)
+        expected = pd.date_range(ts.index.min(), ts.index.max(), freq="MS") if len(ts) else []
+        if ts.index.has_duplicates or not ts.index.equals(pd.DatetimeIndex(expected)):
+            raise ValueError(
+                "Series must have unique, consecutive monthly observations; missing months are not zeros."
+            )
+        if not np.isfinite(target_series).all() or (target_series < 0).any():
+            raise ValueError(
+                "Targets must be finite and nonnegative; missing values require an explicit data policy."
+            )
+        return target_series
+
+    def predict_with_model(
+        self,
+        model_object: Any,
+        model_metadata: Dict[str, Any],
+        time_series_df: pd.DataFrame,
+        horizon_months: int = 12,
+    ) -> ForecastResult:
+        """Generates multi-step forecasts using a loaded model artifact and persisted metadata."""
+        if not isinstance(horizon_months, int) or horizon_months < 1:
+            raise ValueError("horizon_months must be a positive integer.")
+
+        target_series = self._validate_monthly_series(time_series_df)
+        is_baseline = isinstance(model_object, dict) and model_object.get("type") == "baseline"
+        min_required = 1 if is_baseline else max(FeatureEngineer.DEFAULT_LAGS)
+        if len(target_series) < min_required:
+            raise InsufficientDataError(
+                f"Inference requires at least {min_required} consecutive monthly observations; "
+                f"received {len(target_series)}."
+            )
+
+        series_id = str(model_metadata.get("series_id", "unknown"))
+        commodity_desc = str(model_metadata.get("commodity_desc", "unknown"))
+        target_metric = str(model_metadata.get("target_metric", "unknown"))
+        parts = series_id.split("__")
+        inferred_geo = parts[2] if len(parts) >= 3 else "World"
+        geography_desc = str(model_metadata.get("geography_desc") or inferred_geo)
+        champion_name = str(model_metadata.get("champion_model_name", "unknown"))
+
+        anchor_raw = model_metadata.get("anchor_date")
+        anchor_ts = pd.Timestamp(anchor_raw) if anchor_raw else target_series.index[0]
+        anchor_iso = anchor_ts.date().isoformat()
+
+        future_dates = pd.date_range(
+            target_series.index[-1] + pd.offsets.MonthBegin(1), periods=horizon_months, freq="MS"
+        ).date
+
+        if is_baseline:
+            strategy = str(model_object.get("strategy", champion_name))
+            future_preds = self._forecast_baseline(target_series, horizon_months, strategy)
+            feature_columns = list(model_metadata.get("feature_columns") or ["target"])
+        else:
+            future_preds = self._recursive_forecast(
+                model_object, target_series, horizon_months, anchor_date=anchor_ts
+            )
+            feature_columns = list(
+                model_metadata.get("feature_columns") or FeatureEngineer.get_feature_columns()
+            )
+
+        metrics = model_metadata.get("metrics") or {}
+
+        def _metric_float(key: str, default: float = float("nan")) -> float:
+            val = metrics.get(key)
+            return float(val) if val is not None else default
+
+        evaluation = ModelEvaluation(
+            model_name=champion_name,
+            mae=_metric_float("mae"),
+            rmse=_metric_float("rmse"),
+            mape=_metric_float("mape"),
+            wape=_metric_float("wape"),
+            r2=_metric_float("r2"),
+            test_samples=int(metrics.get("test_samples") or 0),
+        )
+
+        calibration_residuals = model_metadata.get("calibration_residuals")
+        calibration_steps = model_metadata.get("calibration_steps")
+        conf_level = model_metadata.get("confidence_level")
+        resolved_conf = float(conf_level) if conf_level is not None else self.confidence_level
+
+        lower_bounds, upper_bounds, interval_method = self.compute_prediction_intervals(
+            predictions=future_preds,
+            confidence_level=resolved_conf,
+            calibration_residuals=calibration_residuals,
+            calibration_steps=calibration_steps,
+            fallback_rmse=metrics.get("rmse"),
+            fallback_mae=metrics.get("mae"),
+        )
+
+        forecast_points = [
+            ForecastPoint(
+                date=f_date,
+                predicted_value=round(float(f_val), 2),
+                lower_bound=round(float(low), 2),
+                upper_bound=round(float(high), 2),
+            )
+            for f_date, f_val, low, high in zip(
+                future_dates, future_preds, lower_bounds, upper_bounds
+            )
+        ]
+
+        uncertainty_label = (
+            "split-conformal calibrated intervals from walk-forward residuals"
+            if interval_method == "split_conformal"
+            else "uncalibrated heuristic bands (z * sigma * sqrt(h))"
+        )
+
+        return ForecastResult(
+            series_id=series_id,
+            commodity_desc=commodity_desc,
+            geography_desc=geography_desc,
+            target_metric=target_metric,
+            champion_model=champion_name,
+            horizon_months=horizon_months,
+            evaluation=evaluation,
+            predictions=forecast_points,
+            evaluation_protocol={
+                "mode": "batch_inference",
+                "model_version": model_metadata.get("version"),
+                "anchor_date": anchor_iso,
+                "confidence_level": resolved_conf,
+                "uncertainty": uncertainty_label,
+                "interval_method": interval_method,
+            },
+            feature_columns=feature_columns,
+            anchor_date=anchor_iso,
+            calibration_residuals=list(calibration_residuals) if calibration_residuals else [],
+            calibration_steps=list(calibration_steps) if calibration_steps else [],
+        )
+
     def run_tournament(
         self,
         time_series_df: pd.DataFrame,
@@ -237,32 +436,22 @@ class ForecastService:
             raise InsufficientDataError(
                 "Evaluation window must contain at least one full forecast horizon."
             )
-        ts = time_series_df.copy()
-        ts["date"] = pd.to_datetime(ts["date"], errors="raise")
-        if ts["date"].isna().any() or not ts["date"].dt.is_month_start.all():
-            raise ValueError("Dates must be valid month starts.")
-        ts = ts.sort_values("date").set_index("date")
-        target_series = ts["value"].astype(float)
-        expected = pd.date_range(ts.index.min(), ts.index.max(), freq="MS") if len(ts) else []
-        if ts.index.has_duplicates or not ts.index.equals(pd.DatetimeIndex(expected)):
-            raise ValueError(
-                "Series must have unique, consecutive monthly observations; missing months are not zeros."
-            )
-        if not np.isfinite(target_series).all() or (target_series < 0).any():
-            raise ValueError(
-                "Targets must be finite and nonnegative; missing values require an explicit data policy."
-            )
-        if len(ts) < self.min_series_length:
+        target_series = self._validate_monthly_series(time_series_df)
+        if len(target_series) < self.min_series_length:
             raise InsufficientDataError(
-                f"Series '{series_id}' has {len(ts)} points, minimum is {self.min_series_length}."
+                f"Series '{series_id}' has {len(target_series)} points, minimum is {self.min_series_length}."
             )
         # Right-aligned, nonoverlapping full horizons; never shorten the requested horizon.
-        blocks = min(self.test_split_months // horizon_months, (len(ts) - 12) // horizon_months)
+        blocks = min(
+            self.test_split_months // horizon_months, (len(target_series) - 12) // horizon_months
+        )
         if blocks < 1:
             raise InsufficientDataError(
                 "Need at least 12 training months and one full evaluation horizon."
             )
-        origins = list(range(len(ts) - blocks * horizon_months, len(ts), horizon_months))
+        origins = list(
+            range(len(target_series) - blocks * horizon_months, len(target_series), horizon_months)
+        )
         candidate_models = self._get_candidate_models()
         ml_allowed = origins[0] - 12 > 10
         if self.candidate_models is None:
@@ -335,24 +524,33 @@ class ForecastService:
                 else FeatureEngineer.get_feature_columns()
             )
 
-        # Heuristic uncertainty bands scaled by random-walk horizon factor sqrt(step_i).
-        z = NormalDist().inv_cdf((1 + self.confidence_level) / 2)
-        forecast_points: List[ForecastPoint] = []
-        base_sigma = max(champion_eval.rmse, champion_eval.mae * 1.25, 0.1)
+        # Compute split-conformal intervals calibrated from walk-forward backtest residuals
+        lower_bounds, upper_bounds, interval_method = self.compute_prediction_intervals(
+            predictions=future_preds,
+            confidence_level=self.confidence_level,
+            calibration_residuals=calibration_residuals,
+            calibration_steps=calibration_steps,
+            fallback_rmse=champion_eval.rmse,
+            fallback_mae=champion_eval.mae,
+        )
 
-        for step_i, (f_date, f_val) in enumerate(zip(future_dates, future_preds), start=1):
-            step_uncertainty = z * base_sigma * np.sqrt(step_i)
-            lower_ci = max(0.0, float(f_val - step_uncertainty))
-            upper_ci = max(0.0, float(f_val + step_uncertainty))
-
-            forecast_points.append(
-                ForecastPoint(
-                    date=f_date,
-                    predicted_value=round(float(f_val), 2),
-                    lower_bound=round(lower_ci, 2),
-                    upper_bound=round(upper_ci, 2),
-                )
+        forecast_points = [
+            ForecastPoint(
+                date=f_date,
+                predicted_value=round(float(f_val), 2),
+                lower_bound=round(float(low), 2),
+                upper_bound=round(float(high), 2),
             )
+            for f_date, f_val, low, high in zip(
+                future_dates, future_preds, lower_bounds, upper_bounds
+            )
+        ]
+
+        uncertainty_label = (
+            "split-conformal calibrated intervals from walk-forward residuals"
+            if interval_method == "split_conformal"
+            else "uncalibrated heuristic bands (z * sigma * sqrt(h))"
+        )
 
         result = ForecastResult(
             series_id=series_id,
@@ -370,7 +568,8 @@ class ForecastService:
                 "origins": [target_series.index[o - 1].isoformat() for o in origins],
                 "selection_metric": "MAE (same ranking as WAPE when defined)",
                 "score_role": "selection validation, not independent test performance",
-                "uncertainty": "uncalibrated heuristic bands (z * sigma * sqrt(h))",
+                "uncertainty": uncertainty_label,
+                "interval_method": interval_method,
                 "anchor_date": anchor_date_iso,
             },
             feature_columns=feature_columns,

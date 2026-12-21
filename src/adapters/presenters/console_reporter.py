@@ -79,19 +79,21 @@ class ConsoleReporter:
 
     @staticmethod
     def print_forecast_table(res: ForecastResult, limit: int = 12) -> None:
-        """Prints multi-step forecasts with heuristic uncertainty bounds for a single series."""
+        """Prints multi-step forecasts with calibrated or heuristic uncertainty bounds."""
         print(f"\n[FORECAST] Multi-Month Horizon: '{res.commodity_desc}' ({res.target_metric})")
         if math.isfinite(res.evaluation.mape):
             mape_pct = res.evaluation.mape * 100
             mape_display = f"{mape_pct:.1f}%"
         else:
             mape_display = "N/A"
+        uncertainty_desc = str(res.evaluation_protocol.get("uncertainty", ""))
+        is_conformal = "conformal" in uncertainty_desc.lower()
+        lower_hdr = "Lower conformal" if is_conformal else "Lower heuristic"
+        upper_hdr = "Upper conformal" if is_conformal else "Upper heuristic"
         print(
             f"   Model: {res.champion_model} | Backtest MAE: {res.evaluation.mae:.2f} | MAPE: {mape_display}"
         )
-        print(
-            f"   {'Month':<12} {'Forecast Value':>18} {'Lower heuristic':>18} {'Upper heuristic':>18}"
-        )
+        print(f"   {'Month':<12} {'Forecast Value':>18} {lower_hdr:>18} {upper_hdr:>18}")
         print("   " + "-" * 70)
         for point in res.predictions[:limit]:
             month_str = point.date.strftime("%Y-%m")

@@ -21,11 +21,21 @@ class DriftReport:
     metrics: List[DriftMetric]
     overall_status: str
     generated_at: str
+    baseline_period: Optional[str] = None
+    target_period: Optional[str] = None
+    baseline_rows: int = 0
+    target_rows: int = 0
+    retrain_triggered: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "overall_status": self.overall_status,
             "generated_at": self.generated_at,
+            "baseline_period": self.baseline_period,
+            "target_period": self.target_period,
+            "baseline_rows": self.baseline_rows,
+            "target_rows": self.target_rows,
+            "retrain_triggered": self.retrain_triggered,
             "metrics": [asdict(m) for m in self.metrics],
         }
 
