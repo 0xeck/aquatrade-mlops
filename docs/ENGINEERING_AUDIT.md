@@ -81,7 +81,7 @@ git diff --check
 Final local result: **57 passed, 0 failed, 0 skipped, 0 errors** on Python 3.12.15.
 Ruff lint, format checks and `git diff --check` passed.
 GitHub Actions `test` completed successfully on commit `12e0598`:
-https://github.com/karsterr/aquatrade-mlops/actions/runs/43105037538 .
+https://github.com/0xeck/aquatrade-mlops/actions/runs/43105037538 .
 An external Sourcery review was still pending when checked; it is separate from
 the repository pytest/Ruff job. Later documentation-only commits may trigger new runs.
 Tests use synthetic fixtures and temporary artifact storage. A real-data full-pipeline
@@ -153,7 +153,7 @@ topics were preserved. Git commit, push, PR and CI outcomes are reported with th
 review handoff.
 
 Pushed branch: `improvement/mlops-quality-audit`.
-Pull request: https://github.com/karsterr/aquatrade-mlops/pull/1 (base: main; unmerged).
+Pull request: https://github.com/0xeck/aquatrade-mlops/pull/1 (base: main; unmerged).
 
 Implementation commits:
 

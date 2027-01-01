@@ -75,7 +75,7 @@ Python **3.12** is the validated and CI-supported environment. Keep `constraints
 ### Installation & Verification
 
 ```bash
-git clone https://github.com/karsterr/aquatrade-mlops.git
+git clone https://github.com/0xeck/aquatrade-mlops.git
 cd aquatrade-mlops
 python3.12 -m venv .venv
 source .venv/bin/activate
